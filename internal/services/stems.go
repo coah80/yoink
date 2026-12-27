@@ -12,11 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -59,8 +59,13 @@ func InitStems() {
 	StemsPython = os.Getenv("STEMS_PYTHON")
 	if StemsPython == "" {
 		StemsPython = "python3"
-		if candidate := filepath.Join(exeDir, "stems-venv", "bin", "python"); exeDir != "" && fileExists(candidate) {
-			StemsPython = candidate
+		venvPython := filepath.Join(exeDir, "stems-venv", "bin", "python")
+		if runtime.GOOS == "windows" {
+			StemsPython = "python"
+			venvPython = filepath.Join(exeDir, "stems-venv", "Scripts", "python.exe")
+		}
+		if exeDir != "" && fileExists(venvPython) {
+			StemsPython = venvPython
 		}
 	}
 
@@ -73,11 +78,13 @@ func InitStems() {
 	stemsMaxWaiting = int32(envInt("STEMS_MAX_WAITING", int(stemsMaxWaiting)))
 	stemsTimeout = time.Duration(envInt("STEMS_TIMEOUT_MINUTES", int(stemsTimeout/time.Minute))) * time.Minute
 
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
-		os.Setenv("XDG_RUNTIME_DIR", fmt.Sprintf("/run/user/%d", os.Getuid()))
+	if runtime.GOOS == "linux" {
+		if os.Getenv("XDG_RUNTIME_DIR") == "" {
+			os.Setenv("XDG_RUNTIME_DIR", fmt.Sprintf("/run/user/%d", os.Getuid()))
+		}
+		stemsSandboxed = os.Getenv("STEMS_SANDBOX") != "false" &&
+			exec.Command("systemd-run", "--user", "--scope", "--quiet", "--collect", "true").Run() == nil
 	}
-	stemsSandboxed = os.Getenv("STEMS_SANDBOX") != "false" &&
-		exec.Command("systemd-run", "--user", "--scope", "--quiet", "--collect", "true").Run() == nil
 }
 
 func StemsAvailable() bool {
@@ -123,10 +130,12 @@ func stemsCommand(ctx context.Context, args ...string) *exec.Cmd {
 			"--",
 		}
 		cmd = exec.CommandContext(ctx, "systemd-run", append(wrapper, python...)...)
+	} else if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, python[0], python[1:]...)
 	} else {
 		cmd = exec.CommandContext(ctx, "nice", append([]string{"-n", "19"}, python...)...)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	setStemsProcAttr(cmd)
 	threads := strconv.Itoa(stemsThreads)
 	cmd.Env = append(os.Environ(),
 		"OMP_NUM_THREADS="+threads,
